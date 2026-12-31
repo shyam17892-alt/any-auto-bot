@@ -31,8 +31,8 @@ logger = logging.getLogger(__name__)
 # TOKENS
 # ============================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9163780468:AAET-s7hqJdIFk_L6opbiK0ZQr7s8tZ80So")
-OWNER_BOT_TOKEN = os.getenv("OWNER_BOT_TOKEN", "")
-OWNER_CHAT_ID = int(os.getenv("OWNER_CHAT_ID", "0"))
+OWNER_BOT_TOKEN = os.getenv("OWNER_BOT_TOKEN", "9041149869:AAGSdxDS1tBDvoKdA7zh14bC6FgP_vTVF88")
+OWNER_CHAT_ID = int(os.getenv("OWNER_CHAT_ID", "8793780594"))
 
 BOT_NAME = "𝙈𝙧 𝙔𝙪𝙣 𝙏𝙤𝙠𝙚𝙣"
 
